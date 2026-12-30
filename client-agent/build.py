@@ -86,7 +86,7 @@ def read_profiles():
             P.append(dict(status=g('Status'), code=g('Store code'), name=gb['n'], street=gb['sr'], city=gb['ct'], state=gb['st'].lower(), zip=gb['zp'], file=f, gb={k: v for k, v in gb.items() if v not in ('', None, [])}))
     return P, at
 
-AAK = {'s': 'Google Analytics 4 Sessions', 'c': 'Google Search Console Clicks', 'p': 'Google Search Console Avg Position', 'i': 'Google Search Console Impressions', 'kw': 'Keywords', 'kg': 'Google Change', 'kl': 'Google Local Change', 'km': 'Google Mobile Change'}
+AAK = {'s': 'Google Analytics 4 Sessions', 'c': 'Google Search Console Clicks', 'p': 'Google Search Console Avg Position', 'i': 'Google Search Console Impressions', 'kw': 'Keywords', 'kg': 'Google Change', 'kl': 'Google Local Change', 'km': 'Google Mobile Change', 'gi': 'Google My Business Impressions', 'gc': 'Google My Business Call Clicks', 'gw': 'Google My Business Website Clicks'}
 def read_aa():
     import openpyxl
     R = {}
@@ -249,7 +249,7 @@ for cid, b in BASE.items():
             o['fixed'] = [k for k, _ in l.get('fx') or [] if k not in {x[0] for x in o['fx']}]
         L[cid, j] = o
 
-act = lambda v: v[1] + v[2]
+act = lambda v: (v[1] or 0) + v[2]
 def change(w, amount, floor):
     """Last 90 days against the time before, per day. None when there is too little to judge."""
     if 'last' not in w or 'before' not in w: return None
@@ -272,6 +272,15 @@ AEND = max((p.split('_')[1] for e in AA.values() for p in e['per']), default='')
 strip = lambda s: n(re.sub(r'\(.*?\)|\b(llc|inc|corp)\b', '', (s or '').lower()))
 ah, an = collections.defaultdict(list), collections.defaultdict(list)
 for k, e in AA.items(): e['id'] = k; (ah[e['host']].append(e) if e['host'] else None); an[strip(e['name'])].append(e)
+SITE = {}  # visits of every row that belongs to a client by its website address
+for h, E_ in ah.items():
+    for e in E_:
+        for p, v in e['per'].items():
+            if v['s'] and v['s'] >= 200: SITE.setdefault((p, h), []).append(v['s'])
+def twin(e, c):
+    """The host of another client with the same visits in every period: then this row, which has no website address, is that client's."""
+    P = [(p, v['s']) for p, v in e['per'].items() if v['s'] and v['s'] >= 200]
+    return next((h for h in {h for _, h in SITE} - {c['host'], c.get('alt')} if P and len(P) > 1 and sum(any(abs(x / s - 1) < .01 for x in SITE.get((p, h), [])) for p, s in P) >= min(2, len(P)) and all((p, h) not in SITE or any(abs(x / s - 1) < .01 for x in SITE[p, h]) for p, s in P)), None)
 aa = {}
 for c in IX:
     R = ah.get(c['host'], []) + (ah.get(c['alt'], []) if c.get('alt') and c['alt'] != c['host'] else []); how = 'site'
@@ -284,6 +293,11 @@ for c in IX:
         return (sum(ok) - sum(not q for q in ok), sum(v is not None for v in x.values()))
     if how == 'name' and any(e['host'] for e in R):
         R = [e for e in R if not e['host'] or fits(e)[0] > 0]
+    if how == 'name':
+        same = [(e, twin(e, c)) for e in R]
+        for e, h in same:
+            if h: warn.append(f"AgencyAnalytics: {e['name']} has no website address and the same visits as {h}. It was not used for {c['name']}.")
+        R = [e for e, h in same if not h]
     if not R: continue
     R = sorted(R, key=fits, reverse=True); e = R[0]; per = max(e['per'], key=lambda p: (p.split('_')[1], days(p.split('_')))); x = dict(e['per'][per])
     for z in R[1:]:
@@ -293,8 +307,27 @@ for c in IX:
     for p, v in e['per'].items(): h[p] = [v['c'], v['s']]
     if x['c'] is not None: h[per][0] = x['c']
     w = windows(h, AEND); lost = [k for q, v in old.items() if q[0] == per.split('_')[0] and q[1] < per.split('_')[1] for k, a_, b in (('clicks', x['c'], v[0]), ('sessions', x['s'], v[1])) if b and b >= 50 and (a_ is None or a_ < .9 * b)]
-    aa[c['id']] = dict(x=x, w=w, hist=h, how=how, made=made(e['made']), lost=lost, per=per, k=change(w, lambda v: v[0], 40))
+    # the last 90 days straight from the files: did the tracking stop, how did the keywords and the position move
+    nine = min((p for p in e['per'] if p.split('_')[1] == AEND and 80 <= days(p.split('_')) <= 100 and p != per), key=lambda p: abs(days(p.split('_')) - 90), default=None); z = dict(e['per'].get(nine) or {})
+    for y in R[1:]:
+        y9, y1 = y['per'].get(nine) or {}, y['per'].get(per) or {}
+        if x['s'] and y1.get('s') and abs(x['s'] / y1['s'] - 1) < .02: z.update({k: v for k, v in y9.items() if z.get(k) is None})
+    stop = [k for k, q in (('clicks', 'c'), ('sessions', 's'), ('gmb', 'gi')) if nine and (x[q] or 0) >= 20 and not z[q]]
+    aa[c['id']] = dict(x=x, w=w, hist=h, how=how, made=made(e['made']), lost=lost, per=per, k=None if 'clicks' in stop else change(w, lambda v: v[0], 40), nine=nine, z=z, stop=stop,
+                       t=[[p, *(None if v[q] is None else int(v[q]) for q in 'cs'), None if v['p'] is None else round(v['p'], 1), None if v['i'] is None else int(v['i'])] for p, v in sorted({**e['per'], per: x, **({nine: z} if nine else {})}.items(), key=lambda q: (-days(q[0].split('_')), q[0]))])
 AMED = S.median([v['k'] for v in aa.values() if v['k']] or [1])
+# a location without a full year in the Google files: AgencyAnalytics has the same Google numbers, when the client has one location
+for cid, z in aa.items():
+    o = L.get((cid, 0)); x = z['x']
+    if not o or (cid, 1) in L or not x.get('gi') or x.get('gw') is None: continue
+    if 'year' in o['w'] and days(o['w']['year'][0]) > 300: continue
+    o['part'] = 2 if 'year' in o['w'] else 1  # 2: the Google files have a part of the year
+    get = lambda v: [None if q is None else int(q) for q in (v.get('gi') or 0, v.get('gc'), v.get('gw') or 0)]
+    if x.get('gc') is not None:
+        if 'year' in o['w']: continue
+        o['w'] = windows({z['per']: get(x), **({z['nine']: [q or 0 for q in get(z['z'])]} if z['nine'] else {})}, AEND)
+    else: o['w']['year'] = (tuple(z['per'].split('_')), get(x))
+    o['src'] = 'aa'
 
 # ---------- what the desks show ----------
 os.makedirs(a.out, exist_ok=True)
@@ -311,13 +344,14 @@ for cid, b in BASE.items():
         v = {}
         if y: v = dict(views=y[1][0], calls=y[1][1], clicks=y[1][2], per='_'.join(y[0]))
         elif l.get('views') is not None: v = dict(views=l['views'], calls=l['calls'], clicks=l['clicks'], per=l.get('per'))
+        if o.get('src'): v['src'] = 'aa'
         if v and y: v.update(trend=word(idx), k=R2(idx), last=w['last'][1] if 'last' in w else None, ya=yoy(w, 'year', act), yl=yoy(w, 'last', act))
         if o['surf'] and y: v['surf'] = o['surf']
         flag = ''
-        if y and full and y[1][0] > 2000 and act(y[1]) / y[1][0] < .05: flag = 'spike' if o['maps'] > .5 else 'low'
+        if y and full and not o.get('src') and y[1][0] > 2000 and act(y[1]) / y[1][0] < .05: flag = 'spike' if o['maps'] > .5 else 'low'
         # a profile with numbers is live, whatever account it is in
-        if cur['gmb'] in ('', 'Not in our GBP accounts') and y: cur['gmb'] = 'In our account, live'
-        d = {k: x for k, x in {**v, 'gmb': cur['gmb']}.items() if x is not None}
+        if cur['gmb'] in ('', 'Not in our GBP accounts') and y: cur['gmb'] = 'Live, seen in AgencyAnalytics' if o.get('src') else 'In our account, live'
+        d = {k: x for k, x in {**v, 'gmb': cur['gmb']}.items() if x is not None or k == 'calls'}
         if 'gb' in o: d.update(gb=o['gb'], fx=o['fx'], code=o['code'], det=PAT, fixed=o['fixed'])
         elif l.get('det'): d.update(gb=l['gb'], fx=l.get('fx') or [], det=l['det'])
         if y or 'gb' in o or l.get('det') or l.get('new'): over.setdefault(cid, {})[j] = d
@@ -325,16 +359,17 @@ for cid, b in BASE.items():
         st = stat(cur['gmb']); st = 1 if st == 0 and 'no store code' in cur['gmb'] else st
         tier = (o['s']['c'].get(K['tier']) if o['s'] else l.get('tier')) or ''; am = (o['i']['p'].get(K['am']) if o['i'] else c['am']) or ''
         opt = [k for k, bad in (('hol', (cur['gb'].get('hol') or '') < a.today), ('pho', 'gb' in o and not o['gb'].get('pn')), ('cov', 'gb' in o and not o['gb'].get('pc')), ('soc', not cur['gb'].get('so'))) if bad] if cur['gb'] else []
-        grows.append([cid, j, b['name'], l['name'], l.get('city') or '', l.get('state') or '', tier, am, st, v.get('views'), v.get('calls'), v.get('clicks'), v.get('trend') or '', [k for k, _ in cur['fx']], int(o['repeat']), 2 if full else 1 if y else 0, v.get('last'), v.get('k'), 1 if 'gb' in o else 0, d.get('ya'), len(o.get('fixed') or []), opt, flag, before])
+        grows.append([cid, j, b['name'], l['name'], l.get('city') or '', l.get('state') or '', tier, am, st, v.get('views'), v.get('calls'), v.get('clicks'), v.get('trend') or '', [k for k, _ in cur['fx']], int(o['repeat']), 2 if full else 1 if y else 0, v.get('last'), v.get('k'), 1 if 'gb' in o else 0, d.get('ya'), len(o.get('fixed') or []), opt, flag, before, o['part'] if o.get('src') else 0])
         T.append(v.get('trend') or ''); U.append(cur['gmb'])
-        if y and not o['repeat']: G.append((y, w.get('last'), w.get('before')))
+        if y and not o['repeat']: G.append((y, w.get('last'), w.get('before')) if y[1][1] is not None else (w['last'], w['last'], None) if 'last' in w else (y, None, None))
         nb = dict(name=l['name'], city=l.get('city'), state=l.get('state'), tier=l.get('tier'), gmb=cur['gmb'], gb=cur['gb'], fx=cur['fx'], hist=o['hist'], views=v.get('views'), calls=v.get('calls'), clicks=v.get('clicks'), per=v.get('per'), det=PAT if 'gb' in o else l.get('det'), new=1 if y or l.get('new') else None)
         locs.append({k: x for k, x in nb.items() if x not in (None, '', [])})
     e = {}
     u = list(dict.fromkeys(x for x in U if x))
     if set(u) != set(c.get('gmb') or []) - {''}: e['s'] = u
     if G:
-        e['g'] = dict(n=len(G), of=len(b['locs']), v=sum(y[1][0] for y, *_ in G), c=sum(y[1][1] for y, *_ in G), w=sum(y[1][2] for y, *_ in G), m=round(S.mean(act(y[1]) / days(y[0]) * 30 for y, *_ in G), 1), t=', '.join(t for t in T if t))
+        e['g'] = dict(n=len(G), of=len(b['locs']), v=sum(y[1][0] for y, *_ in G), c=sum(y[1][1] or 0 for y, *_ in G), w=sum(y[1][2] for y, *_ in G), m=round(S.mean(act(y[1]) / days(y[0]) * 30 for y, *_ in G), 1), t=', '.join(t for t in T if t))
+        if any(y[1][1] is None for y, *_ in G): e['g'].update(nc=1, **({'c': None} if len(G) == 1 else {}))
         z = [(q, r) for _, q, r in G if q and r]
         if z and sum(act(r[1]) / days(r[0]) * 90 for q, r in z) >= 40: e['g']['k'] = R2(sum(act(q[1]) / days(q[0]) for q, r in z) / sum(act(r[1]) / days(r[0]) for q, r in z) / GMED)
         ys = [(x[1], L[cid, j]['w']['ago_year'][1]) for j in range(len(b['locs'])) if 'ago_year' in L[cid, j]['w'] and not L[cid, j]['repeat'] for x in [L[cid, j]['w']['year']]]
@@ -345,16 +380,19 @@ for cid, b in BASE.items():
         if z['k'] is not None: e['a']['k'] = R2(z['k'] / AMED)
         if 'last' in z['w']: e['a']['last'] = z['w']['last'][1]
         if z['lost']: e['a']['lost'] = z['lost']
+        if z['stop']: e['a']['stop'] = z['stop']
+        if len(z['t']) > 1: e['a']['t'] = z['t']
+        if z['nine']: e['a'].update({k: v for k, v in (('kg9', z['z'].get('kg')), ('p9', None if z['z'].get('p') is None else round(z['z']['p'], 1)), ('c9', z['z'].get('c'))) if v is not None})
         q = yoy(z['w'], 'year', lambda v: v[0]);
         if q is not None: e['a']['y'] = q
     if e: now[cid] = e
     base[cid] = dict(name=b['name'], locs=locs, aa=aa[cid]['hist'] if cid in aa else b.get('aa') or {})
 pct = lambda xs: [xs[round(k * (len(xs) - 1) / 20)] for k in range(21)] if (xs := sorted(xs)) else []
-nr = [r for r in grows if r[9] is not None and r[15] == 2 and not r[14]]
+nr = [r for r in grows if r[9] is not None and r[10] is not None and r[15] == 2 and not r[14]]
 common = lambda k: '_'.join(collections.Counter(o['w'][k][0] for o in L.values() if k in o['w'] and 'before' in o['w']).most_common(1)[0][0]) if any(k in o['w'] and 'before' in o['w'] for o in L.values()) else None
 info = dict(made=a.today, wl=common('last'), wb=common('before'), mix=int(any(l.get('det') and 'gb' not in L[k] for cid in BASE for j, l in enumerate(BASE[cid]['locs']) for k in [(cid, j)] if k in L)), gEnd=END, aEnd=AEND, det=PAT, detOld=CFG.get('details_before'), gq=pct([e['g']['m'] for e in now.values() if 'g' in e]), aq=pct([e['a']['m'] for e in now.values() if e.get('a', {}).get('m') is not None]), gmed=round(GMED, 3), amed=round(AMED, 3), yoy=dict(g=sum('y' in e.get('g', {}) for e in now.values()), a=sum('y' in e.get('a', {}) for e in now.values())), n=dict(locs=len(grows), nums=sum(r[15] > 0 for r in grows), det=sum(r[18] for r in grows), aa=len(aa), clients=len(IX)), off=off)
 out('now.json', dict(info=info, c=now))
-out('gmb.json', dict(info=info, med=[S.median(r[k] for r in nr) for k in (9, 10, 11)] if nr else [], n=len(nr), rows=grows))
+out('gmb.json', dict(info=info, med=[round(S.median(r[k] for r in nr)) for k in (9, 10, 11)] if nr else [], n=len(nr), rows=grows))
 out('gmb-now.json', over); out('base.json', base)
 
 # ---------- the blog desk: the same profiles, only for its clients, with the checks written out ----------
@@ -369,13 +407,15 @@ def checks(r, o):
         if fresh and st == 3 and not dup: X.append(['board', 'check', 'high', T, f'Your board says {b or "nothing"}. Google marks this profile as a duplicate.'])
         elif fresh and st == 2 and ok: X.append(['board', 'check', 'high', T, 'Your board says Verified&Optimized. Google shows this profile as not published.'])
         elif not b: X.append(['board', 'check', 'medium' if numbers else 'low', 'No GMB status on your board', 'The profile is live and has numbers. Set the status.' if numbers else 'It is not in your Google files either.'])
+        elif NOACC.match(b) and r[24] == 1: X.append(['board', 'check', 'medium', 'AgencyAnalytics can read this profile', f'Your board says {b}, but AgencyAnalytics shows its views and website clicks. The Google account that is connected there has access. Use it to open the profile.'])
         elif (NOACC.match(b) or dup) and numbers: X.append(['board', 'check', 'medium', T, f'Your board says {b}, but the profile has new views and calls. Open it, then update the board.'])
         elif re.match('need access', b, re.I) and fresh: X.append(['board', 'check', 'medium', T, 'Your board says access is needed, but the profile is already in our account. Finish it there.'])
-        elif ok and not numbers and not fresh: X.append(['board', 'check', 'low', 'Not in your newest Google files', 'Your board says Verified&Optimized. See which Google account has it, and export that account too.'])
+        elif ok and (not numbers or r[24] == 1) and not fresh: X.append(['board', 'check', 'low', 'Not in your newest Google files', 'Your board says Verified&Optimized. See which Google account has it, and export that account too.'])
         if st < 0 and r[15] == 0 and NOACC.match(b): X.append(['none', 'miss', 'high', 'No Google profile in our account', f'Your board says {b}. Ask the AM for access, so the profile can be checked.'])
     if r[17] is not None and r[17] <= .8 and 'last' in o['w'] and 'before' in o['w']:
         x, y = (act(o['w'][k][1]) / days(o['w'][k][0]) for k in ('last', 'before'))
         X.append(['drop', 'check', 'high' if r[17] <= .65 else 'medium', 'Fewer calls and website clicks ' + SINCE, f'About {round(x * 30)} a month now, about {round(y * 30)} a month before. This one went down by {round((1 - x / y) * 100)}%, the profile in the middle by {round((1 - GMED) * 100)}%.'])
+    if r[24] == 1 and r[16] and not r[16][0]: X.append(['gone', 'check', 'high', 'No views in the last 90 days', f'The profile had {r[9]:,} views this year, but none in the last 90 days. Search for it on Google Maps. It can be closed, removed or disconnected.'])
     if r[22] == 'low': X.append(['low', 'check', 'medium', 'Seen a lot, chosen rarely', f'{r[9]:,} views, but only {r[10]:,} calls and {r[11]:,} website clicks. Look at the photos, the reviews, the category and the website link.'])
     if r[22] == 'spike': X.append(['spike', 'check', 'low', 'Very high Maps views', f'{r[9]:,} views, most of them from Maps on phones, and few calls. This can be people passing by. Do not use the views in a report.'])
     if r[21]:
@@ -393,12 +433,12 @@ if a.blog:
         cid = m.pop()
         for r in (r for r in grows if r[0] == cid):
             o, l = L[cid, r[1]], base[cid]['locs'][r[1]]; d = over.get(cid, {}).get(r[1], {}); g = l.get('gb') or {}
-            x = dict(i=r[1], n=r[3], ct=r[4], st=r[5], s=r[8], b=((o['s'] or {}).get('c', {}).get(K['gmb']) if o['s'] else None), v=None if r[9] is None else r[9:12], per=l.get('per'), l=r[16], k=r[12], ya=r[19], det=PAT if r[18] else (l.get('det') or CFG.get('details_before')) if g else None,
+            x = dict(src=o.get('src'), i=r[1], n=r[3], ct=r[4], st=r[5], s=r[8], b=((o['s'] or {}).get('c', {}).get(K['gmb']) if o['s'] else None), v=None if r[9] is None else r[9:12], per=l.get('per'), l=r[16], k=r[12], ya=r[19], det=PAT if r[18] else (l.get('det') or CFG.get('details_before')) if g else None,
                      g={k: v for k, v in g.items() if k in ('n', 'sr', 'ct', 'st', 'zp', 'ph', 'ph2', 'cat', 'cats', 'h', 'hol', 'so', 'url', 'd', 'op', 'two') and v not in (None, '', [])} or None, fx=l.get('fx'), X=checks(r, o), fixed=d.get('fixed'), rep=r[14])
             if 'last' in o['w'] and 'before' in o['w']: x['m'] = [round(act(o['w'][k][1]) / days(o['w'][k][0]) * 30) for k in ('last', 'before')]
             L_.append({k: v for k, v in x.items() if v not in (None, '', [], 0) or k in ('i', 's')})
         blog[c['id']] = L_
-    out('blog-gmb.json', dict(info=info, med=[S.median(r[k] for r in nr) for k in (9, 10, 11)] if nr else [], n=len(nr), c=blog))
+    out('blog-gmb.json', dict(info=info, med=[round(S.median(r[k] for r in nr)) for k in (9, 10, 11)] if nr else [], n=len(nr), c=blog))
 
 snap = lambda i: dict(id=i['id'], name=i['name'], host=host(link(i['p'].get(K['site']))), am=i['p'].get(K['am']) or '', group=i['group'], live=i['p'].get(K['live']) or '', sf=(re.search(r'/Asset/(\w+)', i['p'].get(K['notes']) or '') or ['', ''])[1], ga4=i['p'].get(K['ga4']) or '', subs=[dict(id=s['id'], name=s['name'], **{k: s['c'].get(K[c]) or '' for k, c in (('city', 'city'), ('state', 'state'), ('tier', 'tier'), ('gmb', 'gmb'), ('yext', 'yext'), ('pillar', 'pillar'), ('health', 'health'), ('triage', 'triage'), ('touch', 'touch'), ('tstat', 'tstat'), ('blog', 'blog'), ('need', 'need'))}) for s in i['subs']])
 out('board.json', dict(at=a.today, items=[snap(i) for i in mine]))
